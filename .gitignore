@@ -1,0 +1,6 @@
+node_modules/
+dist/
+pool-gauge-report/
+pool-gauge-demo-report/
+*.log
+.DS_Store

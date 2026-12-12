@@ -1,0 +1,10 @@
+{
+  "info": {
+    "id": "01d3m0b2-a9i0-7000-8000-0000000apisv",
+    "cwd": "/home/demo/projects/api-server"
+  },
+  "session_summary": "API server: rate limiter (demo)",
+  "generated_title": "API server: rate limiter (demo)",
+  "session_kind": "interactive",
+  "current_model_id": "grok-4.7"
+}

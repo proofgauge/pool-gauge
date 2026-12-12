@@ -1,0 +1,55 @@
+{
+  "sessionId": "01d3m0c0-2sml-7000-8000-00000000smal",
+  "updatedAt": "2026-12-01T08:00:20.000Z",
+  "session": {
+    "inputTokens": 32035,
+    "outputTokens": 500,
+    "totalTokens": 32535,
+    "cachedReadTokens": 22425,
+    "cacheCreationTokens": 0,
+    "reasoningTokens": 400,
+    "modelCalls": 2,
+    "costUsdTicks": 334325000,
+    "turnCount": 1,
+    "primaryModelId": "grok-4.7-build",
+    "modelUsage": {
+      "grok-4.7-build": {
+        "inputTokens": 32035,
+        "outputTokens": 500,
+        "totalTokens": 32535,
+        "cachedReadTokens": 22425,
+        "cacheCreationTokens": 0,
+        "reasoningTokens": 400,
+        "modelCalls": 2,
+        "costUsdTicks": 334325000
+      }
+    }
+  },
+  "turns": [
+    {
+      "turnNumber": 1,
+      "inputTokens": 32035,
+      "outputTokens": 500,
+      "totalTokens": 32535,
+      "cachedReadTokens": 22425,
+      "cacheCreationTokens": 0,
+      "reasoningTokens": 400,
+      "modelCalls": 2,
+      "costUsdTicks": 334325000,
+      "turnCount": 1,
+      "primaryModelId": "grok-4.7-build",
+      "modelUsage": {
+        "grok-4.7-build": {
+          "inputTokens": 32035,
+          "outputTokens": 500,
+          "totalTokens": 32535,
+          "cachedReadTokens": 22425,
+          "cacheCreationTokens": 0,
+          "reasoningTokens": 400,
+          "modelCalls": 2,
+          "costUsdTicks": 334325000
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,64 @@
+{
+  "name": "pool-gauge",
+  "version": "0.1.0",
+  "description": "Where did your Grok Build tokens go? Diagnoses local Grok Build session logs: carried context, cache drops, re-reads, retry loops, spike days, and when a fresh session would have saved tokens. Offline, no API key.",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "pool-gauge": "dist/cli.js"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "fixtures/demo",
+    "docs",
+    "README.md",
+    "README.ja.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepare": "tsc -p tsconfig.json",
+    "start": "node dist/cli.js --interactive",
+    "demo": "node dist/cli.js --demo",
+    "fixtures": "npm run build && node scripts/make-fixtures.mjs",
+    "check:no-network": "node scripts/check-no-network.mjs",
+    "test": "npm run build && node scripts/check-no-network.mjs && node --test --test-concurrency=1 test/unit.test.mjs test/synthetic.test.mjs test/cli.test.mjs test/interactive.test.mjs test/docs.test.mjs",
+    "smoke:real": "npm run build && node scripts/smoke-real.mjs"
+  },
+  "keywords": [
+    "grok-build",
+    "grok",
+    "tokens",
+    "usage",
+    "context",
+    "cache",
+    "session-log",
+    "offline",
+    "cost"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/proofgauge/pool-gauge.git"
+  },
+  "homepage": "https://github.com/proofgauge/pool-gauge#readme",
+  "bugs": {
+    "url": "https://github.com/proofgauge/pool-gauge/issues"
+  },
+  "author": "proofgauge",
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "^5.9.3"
+  }
+}
