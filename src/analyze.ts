@@ -44,7 +44,7 @@ export interface TurnA {
   images: number; imageBytes: number;
 }
 export interface Item { turn: number; tool: string; label: string; outBytes: number; tokens: number; tokensBasis: 'measured-interval' | 'estimate-bytes'; carryCalls: number; carryTokens: number; repeatedRead: boolean; images: number }
-export interface Candidate { N: number; X: number; Xcons: number; R: number; savedTokens: number; savedTokensCons: number; remainingInput: number; pctCons: number; pct: number; netTicks?: number; netTicksCons?: number }
+export interface Candidate { N: number; X: number; Xcons: number; R: number; savedTokens: number; savedTokensCons: number; remainingInput: number; pctCons: number; pct: number; penaltyTicks?: number; netTicks?: number; netTicksCons?: number }
 export interface Counterfactual {
   handoffTokens: number; baseline: number; penaltyTicks?: number; candidates: Candidate[];
   firstWorthwhile?: Candidate; best?: Candidate; bestByTicks?: Candidate; dollarsShown: boolean; note?: string;
@@ -76,17 +76,19 @@ export interface Report {
   schemaVersion: 1; tool: { name: 'pool-gauge'; version: string }; demo: boolean;
   scope: { covers: string; cannotSee: string[] };
   params: Omit<Params, 'ratesOverride' | 'showTitles'> & { showTitles: boolean };
-  inputs: { sessions: number; skipped: Array<{ file: string; reason: string }> };
+  inputs: { sessions: number; uncertainSessions: number; skipped: Array<{ file: string; reason: string }> };
   rates: Record<string, Rates>;
   totals: { sessions: number; turns: number; inputTokens: number; cachedReadTokens: number; outputTokens: number; reasoningTokens: number; costUsdTicks: number; cacheRatio: number; parts: { baseline: number; history: number; work: number }; cancelledTicks: number; rewoundTicks: number };
   days: DayRow[]; spikeRule: { applied: boolean; activeDays: number; median: number; mad: number; threshold?: number };
   windows: Window[];
   sessions: SessionReport[];
   now?: NowCheck;
+  nowUnavailable?: boolean;
   basis: Record<string, string>;
 }
 
 export const BASIS: Record<string, string> = {
+  'totals, days, windows, rates': 'exclude sessions with unknown usage semantics. Within those sessions the counters and subtotals are raw and may include cumulative values.',
   'turns[].inputTokens/outputTokens/cachedReadTokens/reasoningTokens/modelCalls/costUsdTicks': 'measured (turn_completed.usage or usage.json)',
   'turns[].ctxStart/ctxEnd': 'measured (params._meta.totalTokens context counter; placeholder first value dropped)',
   'baseline': 'measured (first context value of turn 1 = system prompt + tool definitions)',
@@ -159,8 +161,69 @@ function attribute(t: Turn): Map<ToolCall, { tokens: number; basis: Item['tokens
   return out;
 }
 
+function estimateRestarts(turns: TurnA[], reads: Map<string, number>[], rates: (Rates | undefined)[], B: number, p: Params): Counterfactual {
+  const H = p.handoffTokens;
+  const dollars = rates.every(Boolean);
+  const candidates: Candidate[] = [];
+  const seen = new Set<string>();
+  let rereadTokens = 0;
+  let remaining = sum(turns.map((a) => a.inputTokens));
+  for (let n = 1; n < turns.length; n++) {
+    const prev = turns[n - 1]!, next = turns[n]!;
+    remaining -= prev.inputTokens;
+    for (const [path, tokens] of reads[n - 1]!) {
+      if (seen.has(path)) continue;
+      seen.add(path);
+      rereadTokens += tokens;
+    }
+    // A restart cannot discard history already removed by a compaction.
+    if (next.compactedBefore || !prev.ctxEnd || !next.ctxStart || !next.modelCalls) continue;
+    const history = Math.max(0, Math.min(prev.ctxEnd, next.ctxStart) - B);
+    const R = Math.min(history, rereadTokens);
+    const X = Math.max(0, history - H);
+    const Xcons = Math.max(0, X - R);
+    let savedTokens = 0, savedTokensCons = 0, ticks = 0, ticksCons = 0;
+    for (let t = n; t < turns.length; t++) {
+      const a = turns[t]!;
+      if (a.compactedBefore || !a.ctxStart || !a.parts) break;
+      // Limit the removable prefix to paid history, then charge the hand-off and re-reads.
+      const m = a.modelCalls;
+      const saved = Math.min(m * X, Math.max(0, a.parts.history - m * H));
+      const conservative = Math.max(0, saved - m * R);
+      savedTokens += saved;
+      savedTokensCons += conservative;
+      if (dollars) {
+        const price = priceOf(a.cacheRatio, rates[t]!);
+        ticks += saved * price;
+        ticksCons += conservative * price;
+      }
+    }
+    const c: Candidate = {
+      N: next.index, X, Xcons, R, savedTokens, savedTokensCons, remainingInput: remaining,
+      pct: remaining ? (100 * savedTokens) / remaining : 0, pctCons: remaining ? (100 * savedTokensCons) / remaining : 0,
+    };
+    if (dollars) {
+      const penalty = (B + H) * rates[n]!.uncached;
+      c.penaltyTicks = Math.round(penalty);
+      c.netTicks = Math.round(ticks - penalty);
+      c.netTicksCons = Math.round(ticksCons - penalty);
+    }
+    candidates.push(c);
+  }
+  const cf: Counterfactual = { handoffTokens: H, baseline: B, candidates, dollarsShown: dollars };
+  if (!dollars) cf.note = 'no rates for this model';
+  else if (candidates.length && candidates.every((c) => c.penaltyTicks === candidates[0]!.penaltyTicks)) cf.penaltyTicks = candidates[0]!.penaltyTicks;
+  cf.firstWorthwhile = candidates.find((c) => c.savedTokensCons > 0 && c.pctCons >= p.minSavingPct && c.savedTokensCons >= p.minSavingTokens && (c.netTicksCons === undefined || c.netTicksCons > 0));
+  for (const c of candidates) {
+    if (c.savedTokensCons > (cf.best?.savedTokensCons ?? 0)) cf.best = c;
+    if ((c.netTicksCons ?? 0) > (cf.bestByTicks?.netTicksCons ?? 0)) cf.bestByTicks = c;
+  }
+  return cf;
+}
+
 export function analyzeSession(s: Session, rates: Record<string, Rates>, p: Params): SessionReport {
   const turns = s.turns;
+  const verified = s.usageSemantics !== 'unknown';
   const act = active(s);
   const first = act[0];
   const B = first && first.ctx.length && first.ctx[0]! >= RULES.baselineMin ? first.ctx[0]! : undefined;
@@ -178,7 +241,7 @@ export function analyzeSession(s: Session, rates: Record<string, Rates>, p: Para
       ctxStart: t.ctx[0], ctxEnd: t.ctx[t.ctx.length - 1], compactedBefore: false, cacheBust: false, tinyPromptBigBill: false,
       images: t.userImages + sum(t.tools.map((c) => c.imageCount)), imageBytes: t.userImageBytes + sum(t.tools.map((c) => c.imageBytes)),
     };
-    if (!t.rewound && t.completed && u) {
+    if (verified && !t.rewound && t.completed && u) {
       if (prevActive && prevActive.endMs !== undefined && t.startMs !== undefined) a.gapSec = Math.max(0, Math.round((t.startMs - prevActive.endMs) / 1000));
       if (B !== undefined && a.ctxStart !== undefined) {
         a.carried = t === first ? 0 : Math.max(0, a.ctxStart - B);
@@ -193,9 +256,9 @@ export function analyzeSession(s: Session, rates: Record<string, Rates>, p: Para
     }
     ta.push(a);
   }
-  const actA = ta.filter((a) => !a.rewound && turns[a.index - 1]!.completed && turns[a.index - 1]!.usage);
+  const actA = act.map((t) => ta[t.index - 1]!);
   const k1 = actA[0]?.costUsdTicks ?? 0;
-  actA.forEach((a, i) => { if (i > 0 && a.promptChars <= RULES.tinyPromptChars && k1 > 0 && a.costUsdTicks >= RULES.tinyPromptFactor * k1) a.tinyPromptBigBill = true; });
+  actA.forEach((a, i) => { if (verified && i > 0 && a.promptChars <= RULES.tinyPromptChars && k1 > 0 && a.costUsdTicks >= RULES.tinyPromptFactor * k1) a.tinyPromptBigBill = true; });
   // cache-bust extra cost (needs rates and >= 2 reference turns)
   const refs = actA.filter((a, i) => i > 0 && !a.cacheBust).map((a) => a.cacheRatio);
   if (refs.length >= 2) {
@@ -211,20 +274,23 @@ export function analyzeSession(s: Session, rates: Record<string, Rates>, p: Para
   const lastRead = new Map<string, true>();
   let repeatCount = 0, repeatCarry = 0; const repeatFiles = new Set<string>();
   const loops: SessionReport['retryLoops'] = [];
-  const compactAfter = (i: number) => { for (let j = i + 1; j < act.length; j++) if (actA[j]!.compactedBefore) return j; return act.length; };
+  // Count calls up to the same boundary as the restart estimate, once for all items.
+  const callsAfter = new Array<number>(act.length).fill(0);
+  for (let i = actA.length - 2; i >= 0; i--) {
+    const next = actA[i + 1]!;
+    if (actA[i]!.ctxEnd && next.ctxStart && !next.compactedBefore) callsAfter[i] = next.modelCalls + callsAfter[i + 1]!;
+  }
   act.forEach((t, i) => {
     const a = actA[i]!;
     const att = attribute(t);
     const done = t.tools.filter((c) => c.completed).sort((x, y) => x.order - y.order);
     const k = done.length;
-    const stop = compactAfter(i);
-    const laterCalls = sum(act.slice(i + 1, stop).map((x) => x.usage!.modelCalls));
     const reads = new Map<string, number>();
     const itemOf = new Map<ToolCall, Item>();
     for (const c of done) {
       const at = att.get(c)!;
       const inTurn = a.modelCalls ? Math.ceil((a.modelCalls * (k - c.order)) / (k + 1)) : 0;
-      const carryCalls = inTurn + laterCalls;
+      const carryCalls = verified ? inTurn + callsAfter[i]! : 0;
       let repeated = false;
       if (c.isRead && c.path) {
         if (lastRead.has(c.path)) { repeated = true; repeatCount++; repeatFiles.add(pathLabel(c.path)); }
@@ -248,43 +314,11 @@ export function analyzeSession(s: Session, rates: Record<string, Rates>, p: Para
       if (failed >= 2 || Math.max(...hashes.values()) >= 2) loops.push({ turn: t.index, tool: g[0]!.name, calls: g.length, failed, carryTokens: sum(g.map((c) => itemOf.get(c)!.carryTokens)) });
     }
   });
-  // counterfactual
   let cf: Counterfactual | null = null;
   if (B !== undefined && act.length >= 2) {
-    const H = p.handoffTokens;
-    const dollars = s.usageSemantics !== 'unknown' && act.every((t) => !!dominantRates(t, rates, p.ratesOverride));
-    const firstRates = dollars ? dominantRates(act[0]!, rates, p.ratesOverride)! : undefined;
-    const cands: Candidate[] = [];
-    for (let n = 2; n <= act.length; n++) {
-      const prev = actA[n - 2]!;
-      if (prev.ctxEnd === undefined) continue;
-      const seen = new Map<string, number>();
-      for (let j = 0; j < n - 1; j++) for (const [pth, tok] of readTokensByTurn[j]!) if (!seen.has(pth)) seen.set(pth, tok);
-      const R = Math.min(Math.max(0, prev.ctxEnd - B), sum([...seen.values()]));
-      const X = Math.max(0, prev.ctxEnd - B - H);
-      const Xc = Math.max(0, prev.ctxEnd - B - H - R);
-      let savedTokens = 0, savedCons = 0, remaining = 0, ticks = 0, ticksC = 0;
-      let stopped = false;
-      for (let t = n; t <= act.length; t++) {
-        const a = actA[t - 1]!;
-        remaining += a.inputTokens;
-        if (t > n && a.compactedBefore) stopped = true;
-        if (stopped) continue;
-        savedTokens += a.modelCalls * X; savedCons += a.modelCalls * Xc;
-        if (dollars) { const pr = priceOf(a.cacheRatio, dominantRates(act[t - 1]!, rates, p.ratesOverride)!); ticks += a.modelCalls * X * pr; ticksC += a.modelCalls * Xc * pr; }
-      }
-      const c: Candidate = { N: actA[n - 1]!.index, X, Xcons: Xc, R, savedTokens, savedTokensCons: savedCons, remainingInput: remaining, pct: remaining ? (100 * savedTokens) / remaining : 0, pctCons: remaining ? (100 * savedCons) / remaining : 0 };
-      if (dollars) { const pen = (B + H) * firstRates!.uncached; c.netTicks = Math.round(ticks - pen); c.netTicksCons = Math.round(ticksC - pen); }
-      cands.push(c);
-    }
-    cf = { handoffTokens: H, baseline: B, candidates: cands, dollarsShown: dollars };
-    if (dollars) cf.penaltyTicks = Math.round((B + H) * firstRates!.uncached);
-    else cf.note = s.usageSemantics === 'unknown' ? 'usage semantics unknown' : 'no rates for this model';
-    cf.firstWorthwhile = cands.find((c) => c.pctCons >= p.minSavingPct && c.savedTokensCons >= p.minSavingTokens && (c.netTicksCons === undefined || c.netTicksCons > 0));
-    let best: Candidate | undefined;
-    for (const c of cands) if (c.savedTokensCons > 0 && (!best || c.savedTokensCons > best.savedTokensCons)) best = c;
-    cf.best = best;
-    if (dollars) { let bt: Candidate | undefined; for (const c of cands) if ((c.netTicksCons ?? 0) > 0 && (!bt || c.netTicksCons! > bt.netTicksCons!)) bt = c; cf.bestByTicks = bt; }
+    cf = verified
+      ? estimateRestarts(actA, readTokensByTurn, act.map((t) => dominantRates(t, rates, p.ratesOverride)), B, p)
+      : { handoffTokens: p.handoffTokens, baseline: B, candidates: [], dollarsShown: false, note: 'usage semantics unknown' };
   }
   // totals
   const T = (f: (a: TurnA) => number, list = actA) => sum(list.map(f));
@@ -298,20 +332,21 @@ export function analyzeSession(s: Session, rates: Record<string, Rates>, p: Para
   const parts = withParts.length ? { baseline: T((a) => a.parts!.baseline, withParts), history: T((a) => a.parts!.history, withParts), work: T((a) => a.parts!.work, withParts) } : undefined;
   const cancelledA = allUsage.filter((a) => a.stopReason === 'cancelled');
   const rewA = allUsage.filter((a) => a.rewound);
-  const last = actA[actA.length - 1];
-  const carriedNow = B !== undefined && last?.ctxEnd !== undefined ? Math.max(0, last.ctxEnd - B) : undefined;
+  const last = ta.filter((a) => !a.rewound).at(-1);
+  const carriedNow = verified && B !== undefined && last?.ctxEnd && last.inputTokens ? Math.max(0, last.ctxEnd - B) : undefined;
   const topItems = [...items].sort((a, b) => b.carryTokens - a.carryTokens || a.turn - b.turn).slice(0, 5).filter((i) => i.carryTokens > 0);
   // verdict
   let verdict: Verdict;
-  if (cf?.firstWorthwhile) { verdict = 'restart'; reasons.push('restart-point'); }
+  if (!verified) { verdict = 'not-enough-data'; reasons.push('usage-semantics'); }
+  else if (cf?.firstWorthwhile) { verdict = 'restart'; reasons.push('restart-point'); }
   else if ((carriedNow ?? 0) >= RULES.heavyCarry || topItems.some((i) => i.carryTokens >= RULES.heavyItemCarry) || loops.length) {
     verdict = 'heavy';
     if ((carriedNow ?? 0) >= RULES.heavyCarry) reasons.push('carried-context');
     if (topItems.some((i) => i.carryTokens >= RULES.heavyItemCarry)) reasons.push('heavy-item');
     if (loops.length) reasons.push('retry-loop');
-  } else if (act.length < 2 || B === undefined || s.usageSemantics === 'unknown') {
+  } else if (act.length < 2 || B === undefined) {
     verdict = 'not-enough-data';
-    reasons.push(!act.length ? 'no-usage' : act.length < 2 ? 'single-turn' : B === undefined ? 'no-baseline' : 'usage-semantics');
+    reasons.push(!act.length ? 'no-usage' : act.length < 2 ? 'single-turn' : 'no-baseline');
   } else verdict = 'fine';
   const id = s.meta.id;
   return {
@@ -340,12 +375,13 @@ export function dayKey(ms: number, tz: string): string {
 export function analyze(sessions: Session[], p: Params, opts: { demo?: boolean; skipped?: Array<{ file: string; reason: string }> } = {}): Report {
   const rates = fitRatesByModel(sessions);
   const reps = sessions.map((s) => analyzeSession(s, rates, p));
+  const verified = reps.filter((r) => r.usageSemantics !== 'unknown');
   // days
   const dayMap = new Map<string, DayRow & { ids: Set<string> }>();
-  reps.forEach((r) => {
+  verified.forEach((r) => {
     for (const a of r.turns) {
       const ms = a.endMs ?? a.startMs;
-      if (ms === undefined || (!a.inputTokens && !a.costUsdTicks)) continue;
+      if (ms === undefined || (!a.inputTokens && !a.outputTokens && !a.costUsdTicks)) continue;
       const d = dayKey(ms, p.tz);
       const row = dayMap.get(d) ?? { date: d, inputTokens: 0, costUsdTicks: 0, turns: 0, sessions: 0, spike: false, ids: new Set<string>(), parts: { baseline: 0, history: 0, work: 0 } };
       row.inputTokens += a.inputTokens; row.costUsdTicks += a.costUsdTicks; row.turns++; row.ids.add(r.id);
@@ -364,17 +400,17 @@ export function analyze(sessions: Session[], p: Params, opts: { demo?: boolean; 
     for (const d of days) d.spike = d.inputTokens >= thr && (mad > 0 || d.inputTokens > med);
   }
   // rolling windows relative to the newest turn in the data
-  const newest = Math.max(0, ...reps.map((r) => r.lastActiveMs ?? 0));
+  const newest = Math.max(0, ...verified.map((r) => r.lastActiveMs ?? 0));
   const windows: Window[] = [];
   if (newest) for (const [label, span] of [['24h', 86_400_000], ['7d', 7 * 86_400_000]] as const) {
     const from = newest - span;
-    const per = reps.map((r) => ({ r, v: sum(r.turns.filter((a) => { const ms = a.endMs ?? a.startMs; return ms !== undefined && ms > from && ms <= newest; }).map((a) => a.inputTokens)) })).filter((x) => x.v > 0);
+    const per = verified.map((r) => ({ r, v: sum(r.turns.filter((a) => { const ms = a.endMs ?? a.startMs; return ms !== undefined && ms > from && ms <= newest; }).map((a) => a.inputTokens)) })).filter((x) => x.v > 0);
     const total = sum(per.map((x) => x.v));
     windows.push({ label, fromMs: from, toMs: newest, inputTokens: total, top: per.sort((a, b) => b.v - a.v || a.r.id.localeCompare(b.r.id)).slice(0, 5).map((x) => ({ id8: x.r.id8, project: x.r.project, inputTokens: x.v, share: total ? x.v / total : 0 })) });
   }
   const order: Record<Verdict, number> = { restart: 0, heavy: 1, fine: 2, 'not-enough-data': 3 };
   reps.sort((a, b) => order[a.verdict] - order[b.verdict] || (b.counterfactual?.best?.savedTokensCons ?? 0) - (a.counterfactual?.best?.savedTokensCons ?? 0) || b.totals.inputTokens - a.totals.inputTokens || a.id.localeCompare(b.id));
-  const tot = (f: (r: SessionReport) => number) => sum(reps.map(f));
+  const tot = (f: (r: SessionReport) => number) => sum(verified.map(f));
   const inputTokens = tot((r) => r.totals.inputTokens);
   const cached = tot((r) => r.totals.cachedReadTokens);
   const { ratesOverride, ...pub } = p;
@@ -382,10 +418,10 @@ export function analyze(sessions: Session[], p: Params, opts: { demo?: boolean; 
     schemaVersion: 1, tool: { name: 'pool-gauge', version: VERSION }, demo: !!opts.demo,
     scope: { covers: 'local Grok Build sessions on this computer', cannotSee: ['weekly-pool-percent (Grok Bot / Ultra plan usage)', 'other devices and cloud chats', 'deleted sessions', 'how your plan weights cached tokens'] },
     params: pub,
-    inputs: { sessions: sessions.length, skipped: opts.skipped ?? [] },
+    inputs: { sessions: sessions.length, uncertainSessions: reps.length - verified.length, skipped: opts.skipped ?? [] },
     rates: ratesOverride ? { override: ratesOverride } : rates,
     totals: {
-      sessions: reps.length, turns: tot((r) => r.turnsTotal), inputTokens, cachedReadTokens: cached, outputTokens: tot((r) => r.totals.outputTokens),
+      sessions: verified.length, turns: tot((r) => r.turnsTotal), inputTokens, cachedReadTokens: cached, outputTokens: tot((r) => r.totals.outputTokens),
       reasoningTokens: tot((r) => r.totals.reasoningTokens), costUsdTicks: tot((r) => r.totals.costUsdTicks), cacheRatio: inputTokens ? cached / inputTokens : 0,
       parts: { baseline: tot((r) => r.parts?.baseline ?? 0), history: tot((r) => r.parts?.history ?? 0), work: tot((r) => r.parts?.work ?? 0) },
       cancelledTicks: tot((r) => r.cancelled.costUsdTicks), rewoundTicks: tot((r) => r.rewound.costUsdTicks),
@@ -396,18 +432,18 @@ export function analyze(sessions: Session[], p: Params, opts: { demo?: boolean; 
 
 /** Forward-looking check of one session (the newest, usually). */
 export function nowCheck(r: SessionReport, rates: Record<string, Rates>, p: Params, s: Session): NowCheck | undefined {
-  if (r.baseline === undefined) return undefined;
-  const act = r.turns.filter((a) => !a.rewound && a.inputTokens > 0 && a.ctxEnd !== undefined);
+  if (r.baseline === undefined || r.usageSemantics === 'unknown') return undefined;
+  const act = r.turns.filter((a) => !a.rewound);
   const last = act[act.length - 1];
-  if (!last) return undefined;
-  const recent = act.slice(-3);
+  if (!last || !last.ctxEnd || !last.modelCalls || !last.inputTokens) return undefined;
+  const recent = act.filter((a) => a.inputTokens > 0 && a.modelCalls > 0).slice(-3);
   const m = Math.max(1, Math.round(median(recent.map((a) => a.modelCalls))));
   const projectedInput = m * last.ctxEnd!;
   const freshInput = m * (r.baseline + p.handoffTokens);
   const out: NowCheck = { id8: r.id8, project: r.project, carriedNow: Math.max(0, last.ctxEnd! - r.baseline), ctxEnd: last.ctxEnd!, baseline: r.baseline, medianCalls: m, projectedInput, freshInput, warn: false, warnCarry: p.warnCarry };
   const turn = s.turns[last.index - 1];
   const rt = turn ? dominantRates(turn, rates, p.ratesOverride) : undefined;
-  if (rt && r.usageSemantics !== 'unknown') {
+  if (rt) {
     const pr = sum(recent.map((a) => priceOf(a.cacheRatio, rt))) / recent.length;
     out.projectedTicks = Math.round(projectedInput * pr);
     // a fresh session pays its first call without cache, later calls at the recent cache mix

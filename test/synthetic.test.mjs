@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { analyze, parseText, synthSession, demoSpecs, demoFiles, DEFAULT_PARAMS, findSessionFiles, loadSession, SYNTH_BASELINE } from '../dist/index.js';
+import { analyze, analyzeSession, nowCheck, parseText, synthSession, demoSpecs, demoFiles, DEFAULT_PARAMS, findSessionFiles, loadSession, SYNTH_BASELINE } from '../dist/index.js';
 import { Log, usage, workedExample, tmpdir, writeSession } from './helpers.mjs';
 
 const P = { ...DEFAULT_PARAMS, tz: 'Asia/Tokyo' };
@@ -114,6 +114,42 @@ test('compaction: a context drop marks the turn and stops restart savings at tha
   const c = r.counterfactual.candidates.find((x) => x.N === 3);
   const untilCompaction = r.turns.filter((a) => a.index >= 3 && a.index < 10).reduce((s, a) => s + a.modelCalls * c.X, 0);
   assert.equal(c.savedTokens, untilCompaction);
+  assert.ok(!r.counterfactual.candidates.some((x) => x.N === 10));
+  assert.ok(r.counterfactual.candidates.some((x) => x.N === 11));
+});
+
+test('a restart at a compaction cannot save 224,000 tokens on 40,000 input', () => {
+  const a = usage(300000, 120000, 200, 4), b = usage(40000, 10000, 300, 2);
+  const log = new Log().user('a').think(15000).think(40000).think(130000).done(a).user('b').think(20000).done(b);
+  const s = parseText(log.text(), { usageJson: { turns: [a, b] } });
+  const r = analyze([s], P).sessions[0];
+  assert.equal(r.turns[1].compactedBefore, true);
+  assert.deepEqual(r.counterfactual.candidates, []);
+  assert.equal(r.verdict, 'fine');
+});
+
+test('savings and costs respect paid history, missing context and the model at restart', () => {
+  const a = usage(300000, 0, 200, 4, 'first'), b = usage(40000, 10000, 300, 2, 'second');
+  const c = usage(200000, 0, 100, 2, 'third');
+  const log = new Log().user('a').think(15000).think(40000).think(130000).done(a)
+    .user('b').think(100000).done(b).user('c').think(100000).done(c);
+  const rates = { first: { uncached: 20000, cached: 5000 }, second: { uncached: 4000, cached: 2000 }, third: { uncached: 2000, cached: 500 } };
+  const s = parseText(log.text(), { usageJson: { turns: [a, b, c] } });
+  const cf = analyzeSession(s, rates, P).counterfactual;
+  const [before2, before3] = cf.candidates;
+  assert.equal(before2.savedTokens, 4000 + 164000);
+  assert.equal(before2.penaltyTicks, 18000 * 4000);
+  assert.equal(before3.penaltyTicks, 18000 * 2000);
+  assert.equal(cf.penaltyTicks, undefined, 'different models have different start costs');
+  assert.equal(before2.netTicks, 4000 * 3500 + 164000 * 2000 - before2.penaltyTicks);
+  s.turns[2].ctx = [];
+  const missing = analyzeSession(s, rates, P);
+  const [bounded] = missing.counterfactual.candidates;
+  assert.equal(missing.counterfactual.candidates.length, 1);
+  assert.equal(bounded.savedTokens, 4000);
+  assert.equal(bounded.remainingInput, 240000);
+  assert.equal(bounded.netTicksCons, 4000 * 3500 - bounded.penaltyTicks);
+  assert.equal(nowCheck(missing, rates, P, s), undefined, 'do not project from a stale counter');
 });
 
 test('cumulative usage with no usage.json → unknown semantics, tokens only, no restart verdict', () => {
@@ -121,6 +157,20 @@ test('cumulative usage with no usage.json → unknown semantics, tokens only, no
   const r = analyze([parseSynth(synthSession(spec))], P).sessions[0];
   assert.equal(r.usageSemantics, 'unknown');
   assert.equal(r.counterfactual.dollarsShown, false);
+  assert.deepEqual(r.counterfactual.candidates, []);
+  assert.equal(r.verdict, 'not-enough-data');
+});
+
+test('unknown cumulative rows stay inspectable and cannot inflate verified totals, windows, spikes or rates', () => {
+  const unverified = parseSynth(synthSession({ ...demoSpecs()[0], id: 'unverified', cumulativeUsage: true, omitUsageJson: true }));
+  const good = demoFiles().slice(1).map(parseSynth);
+  const before = analyze(good, P);
+  const mixed = analyze([...good, unverified], P);
+  assert.equal(mixed.inputs.uncertainSessions, 1);
+  for (const key of ['totals', 'days', 'windows', 'spikeRule', 'rates']) assert.deepEqual(mixed[key], before[key], key);
+  const raw = mixed.sessions.find((s) => s.id === 'unverified');
+  assert.equal(raw.turns.at(-1).inputTokens, unverified.turns.at(-1).usage.inputTokens);
+  assert.equal(nowCheck(raw, mixed.rates, P, unverified), undefined);
 });
 
 test('cumulative usage with usage.json → per-turn values restored', () => {
@@ -176,7 +226,10 @@ test('property check on 60 seeded random sessions: sums, ranges and monotone est
       assert.ok(a.parts.work >= 0 && a.parts.history >= 0 && a.cacheRatio >= 0 && a.cacheRatio <= 1);
     }
     const cands = r.counterfactual?.candidates ?? [];
-    for (const c of cands) { assert.ok(c.savedTokensCons <= c.savedTokens && c.savedTokensCons >= 0 && c.Xcons <= c.X); }
+    for (const c of cands) {
+      assert.ok(c.savedTokensCons <= c.savedTokens && c.savedTokensCons >= 0 && c.Xcons <= c.X);
+      assert.ok(c.savedTokens <= c.remainingInput && c.pct <= 100 && c.pctCons <= c.pct);
+    }
     for (let i = 1; i < cands.length; i++) assert.ok(cands[i].X >= cands[i - 1].X, 'X never shrinks as context grows (no compaction here)');
     assert.equal(r.totals.costUsdTicks, s.turns.reduce((x, t) => x + t.usage.costUsdTicks, 0));
   }

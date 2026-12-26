@@ -28,32 +28,74 @@ function stableJson(v: unknown): string {
 function emptyCore(): UsageCore {
   return { inputTokens: 0, outputTokens: 0, cachedReadTokens: 0, cacheCreationTokens: 0, reasoningTokens: 0, modelCalls: 0, costUsdTicks: 0 };
 }
-function core(v: unknown): UsageCore {
-  const o = obj(v) || {};
+const fields = Object.keys(emptyCore()) as Array<keyof UsageCore>;
+function core(o: Record<string, unknown>): UsageCore | null {
   const c = emptyCore();
-  for (const k of Object.keys(c) as Array<keyof UsageCore>) c[k] = Math.max(0, Math.round(num(o[k]) ?? 0));
+  for (const k of fields) {
+    if (o[k] === undefined) continue;
+    const value = num(o[k]);
+    if (value === undefined || !Number.isSafeInteger(value) || value < 0) return null;
+    c[k] = value;
+  }
   return c;
 }
 export function parseUsage(v: unknown): Usage | null {
   const o = obj(v);
   if (!o || num(o.inputTokens) === undefined) return null;
+  const totals = core(o);
+  if (!totals) return null;
   const byModel: Record<string, UsageCore> = {};
   const mu = obj(o.modelUsage);
-  if (mu) for (const [k, x] of Object.entries(mu)) if (obj(x)) byModel[k] = core(x);
-  return { ...core(o), byModel };
+  if (mu) for (const [k, x] of Object.entries(mu)) {
+    const row = obj(x);
+    if (!row) continue;
+    const parsed = core(row);
+    if (!parsed) return null;
+    byModel[k] = parsed;
+  }
+  return { ...totals, byModel };
 }
+function validCore(c: UsageCore): boolean {
+  return fields.every((k) => c[k] >= 0) && c.cachedReadTokens <= c.inputTokens && c.reasoningTokens <= c.outputTokens;
+}
+function validUsage(u: Usage): boolean { return validCore(u) && Object.values(u.byModel).every(validCore); }
 function subUsage(a: Usage, b: Usage): Usage {
   const d = (x: UsageCore, y: UsageCore): UsageCore => {
     const c = emptyCore();
-    for (const k of Object.keys(c) as Array<keyof UsageCore>) c[k] = Math.max(0, x[k] - y[k]);
+    for (const k of fields) c[k] = x[k] - y[k];
     return c;
   };
   const byModel: Record<string, UsageCore> = {};
-  for (const k of Object.keys(a.byModel)) byModel[k] = d(a.byModel[k]!, b.byModel[k] ?? emptyCore());
+  for (const k of new Set([...Object.keys(a.byModel), ...Object.keys(b.byModel)])) {
+    byModel[k] = d(a.byModel[k] ?? emptyCore(), b.byModel[k] ?? emptyCore());
+  }
   return { ...d(a, b), byModel };
 }
 function sameCore(a: UsageCore, b: UsageCore): boolean {
-  return a.inputTokens === b.inputTokens && a.outputTokens === b.outputTokens && a.cachedReadTokens === b.cachedReadTokens && a.costUsdTicks === b.costUsdTicks && a.modelCalls === b.modelCalls;
+  return fields.every((k) => a[k] === b[k]);
+}
+
+/** Never shift a row over a missing event. Numbered rows must cover 1..count exactly once. */
+function orderedRows(raw: unknown[], count: number): Usage[] | undefined {
+  if (raw.length !== count) return;
+  const numbered = raw.some((v) => obj(v)?.turnNumber !== undefined);
+  const rows: Usage[] = [];
+  for (const [i, v] of raw.entries()) {
+    const n = numbered ? num(obj(v)?.turnNumber) : i + 1;
+    const u = parseUsage(v);
+    if (!n || !Number.isInteger(n) || n < 1 || n > count || rows[n - 1] || !u) return;
+    rows[n - 1] = u;
+  }
+  return rows;
+}
+
+/** A matching last row alone cannot prove cumulative usage if any delta is impossible. */
+function reconcile(rows: Usage[], total: Usage | null): { rows: Usage[]; semantics: UsageSemantics } | undefined {
+  if (!rows.length || !rows.every(validUsage)) return;
+  if (!total || sameCore(rows.reduce(addUsage), total)) return { rows, semantics: 'per-turn' };
+  if (!sameCore(rows[rows.length - 1]!, total)) return;
+  const deltas = rows.map((u, i) => i ? subUsage(u, rows[i - 1]!) : u);
+  if (deltas.every(validUsage)) return { rows: deltas, semantics: 'cumulative-converted' };
 }
 
 /** Images: ACP blocks {type:"image", data, mimeType}; also image_url / mimeType image/* forms. */
@@ -245,45 +287,48 @@ export function buildSession(file: string, p: GrokParser, side: SideFiles, fallb
     contextTokensUsed: num(sig?.contextTokensUsed),
     contextWindowTokens: num(sig?.contextWindowTokens),
   };
-  const completed = r.turns.filter((t) => t.completed && t.usage);
-  let usageSource: Session['usageSource'] = completed.length ? 'updates.jsonl' : 'none';
-  let semantics: UsageSemantics = completed.length <= 1 ? 'per-turn' : 'unknown';
+  const completed = r.turns.filter((t) => t.completed);
+  const updates = completed.flatMap((t) => t.usage ? [t.usage] : []);
+  let usageSource: Session['usageSource'] = updates.length ? 'updates.jsonl' : 'none';
+  let semantics: UsageSemantics = 'unknown';
   const uj = obj(side.usageJson);
   const ujId = str(uj?.sessionId);
-  const ujUsable = uj && (!ujId || !p.sessionId || ujId === p.sessionId);
-  if (uj && !ujUsable) warnings.push('usage.json belongs to another session; ignored');
-  if (ujUsable && completed.length) {
-    const rows = Array.isArray(uj!.turns) ? (uj!.turns as unknown[]).map(parseUsage) : [];
-    const sess = parseUsage(uj!.session);
-    if (rows.length === completed.length && rows.every(Boolean)) {
-      const fromUpdates = completed.map((t) => t.usage!);
-      const equal = rows.every((row, i) => sameCore(row!, fromUpdates[i]!));
-      if (!equal) {
-        let acc: Usage | null = null; let cumulative = true;
-        rows.forEach((row, i) => { acc = acc ? addUsage(acc, row!) : row!; if (!sameCore(acc, fromUpdates[i]!)) cumulative = false; });
-        warnings.push(cumulative ? 'turn_completed usage is cumulative; per-turn values were taken from usage.json' : 'usage.json and updates.jsonl disagree; usage.json (the documented "grok usage" record) was used');
-      }
-      completed.forEach((t, i) => { t.usage = rows[i]!; });
+  const logId = p.sessionId || str(obj(sum?.info)?.id);
+  const sameSession = !ujId || !logId || ujId === logId;
+  if (!sameSession) warnings.push('usage.json belongs to another session; ignored');
+  const total = sameSession ? parseUsage(uj?.session) : null;
+  const count = sameSession ? num(obj(uj?.session)?.turnCount) : undefined;
+  const compatible = (count === undefined || count === completed.length) && !(sameSession && uj?.session != null && !total);
+  if (!compatible) warnings.push('usage.json session total is invalid or covers a different number of turns');
+  const raw = sameSession && Array.isArray(uj?.turns) ? uj.turns : [];
+  const ordered = compatible && raw.length ? orderedRows(raw, completed.length) : undefined;
+  const sideRows = ordered && reconcile(ordered, total);
+  if (raw.length && !sideRows) warnings.push('usage.json turn rows are incomplete, invalid or inconsistent with the session total; ignored');
+  // Without a total, only documented usage.json rows or one completed turn are unambiguous.
+  const resolved = sideRows ?? (compatible && updates.length === completed.length && (total || updates.length === 1)
+    ? reconcile(updates, total) : undefined);
+  if (resolved) {
+    semantics = resolved.semantics;
+    if (sideRows) {
       usageSource = 'usage.json';
-      semantics = 'per-turn';
-    } else if (sess && completed.length >= 2) {
-      const us = completed.map((t) => t.usage!);
-      const total = us.reduce((a, b) => addUsage(a, b));
-      const last = us[us.length - 1]!;
-      const monotone = us.every((x, i) => i === 0 || (x.inputTokens >= us[i - 1]!.inputTokens && x.costUsdTicks >= us[i - 1]!.costUsdTicks));
-      if (sameCore(total, sess)) semantics = 'per-turn';
-      else if (monotone && sameCore(last, sess)) {
-        for (let i = us.length - 1; i > 0; i--) completed[i]!.usage = subUsage(us[i]!, us[i - 1]!);
-        semantics = 'cumulative-converted';
-        warnings.push('turn_completed usage looked cumulative (matches usage.json totals); converted to per-turn values');
-      } else warnings.push('could not tell whether per-turn usage is per turn or cumulative');
+      if (updates.length !== completed.length) {
+        warnings.push('missing turn usage restored from usage.json');
+      } else if (resolved.rows.some((u, i) => !sameCore(u, updates[i]!))) {
+        let acc: Usage | undefined;
+        const cumulative = resolved.rows.every((u, i) => {
+          acc = acc ? addUsage(acc, u) : u;
+          return sameCore(acc, updates[i]!);
+        });
+        warnings.push(cumulative ? 'turn_completed usage is cumulative; used usage.json' : 'usage.json and updates.jsonl disagree; used usage.json');
+      }
     }
-  }
-  if (semantics === 'unknown') warnings.push('usage semantics unknown: token views are shown, restart dollar estimates are hidden');
-  for (const t of completed) {
-    const u = t.usage!;
-    if (u.cachedReadTokens > u.inputTokens || u.reasoningTokens > u.outputTokens) warnings.push('turn ' + t.index + ': usage numbers break the expected rules (cached ≤ input, reasoning ≤ output)');
-  }
+    if (semantics === 'cumulative-converted') warnings.push(usageSource + ' cumulative usage converted to per-turn values');
+    completed.forEach((t, i) => { t.usage = resolved.rows[i]!; });
+  } else if (completed.length) {
+    if (updates.length !== completed.length) warnings.push('missing or invalid usage on a completed turn');
+    if (updates.some((u) => !validUsage(u))) warnings.push('invalid usage counters (expected cached ≤ input and reasoning ≤ output)');
+    warnings.push('usage semantics unknown; raw counters are excluded from totals, rate fitting and projections');
+  } else if (r.turns.length) warnings.push('no completed turns yet');
   if (meta.parentSessionId) warnings.push('forked or restored session: its first turn may include inherited history');
   if (r.badLines) warnings.push(r.badLines + ' unreadable line(s) skipped');
   return { file, meta, turns: r.turns, usageSource, usageSemantics: semantics, rewinds: r.rewinds, badLines: r.badLines, truncatedTail: r.truncatedTail, warnings };

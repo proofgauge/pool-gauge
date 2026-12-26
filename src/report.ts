@@ -22,6 +22,7 @@ function money(ticks: number, rep: Report, lang: Lang): string {
 function restartOf(r: SessionReport): Candidate | undefined { return r.counterfactual?.firstWorthwhile; }
 
 export function sessionFindings(r: SessionReport, rep: Report, lang: Lang): string[] {
+  if (r.usageSemantics === 'unknown') return [REASON[lang]['usage-semantics']!];
   const t = T[lang];
   const out: string[] = [];
   const cf = r.counterfactual;
@@ -47,7 +48,7 @@ export function sessionFindings(r: SessionReport, rep: Report, lang: Lang): stri
   return out;
 }
 
-const flagged = (r: SessionReport) => r.verdict === 'restart' || r.verdict === 'heavy' || sessionHasNotes(r);
+const flagged = (r: SessionReport) => r.usageSemantics !== 'unknown' && (r.verdict === 'restart' || r.verdict === 'heavy' || sessionHasNotes(r));
 function sessionHasNotes(r: SessionReport): boolean { return r.cacheBusts > 0 || r.repeatedReads.count > 0 || r.cancelled.turns > 0 || r.rewound.turns > 0 || r.images.count > 0; }
 
 function headline(rep: Report, lang: Lang): string[] {
@@ -96,12 +97,26 @@ export function nowLines(rep: Report, lang: Lang): string[] {
   return out;
 }
 
-export function renderText(rep: Report, lang: Lang, opts: { maxSessions?: number } = {}): string {
+function coverageNotes(rep: Report, lang: Lang): string[] {
+  const notes: string[] = [];
+  if (rep.inputs.uncertainSessions) notes.push(T[lang].uncertain(rep.inputs.uncertainSessions));
+  if (rep.nowUnavailable) notes.push(T[lang].nowUnavailable);
+  if (!rep.totals.turns && !rep.inputs.uncertainSessions) notes.push(T[lang].noData);
+  return notes;
+}
+
+function sessionAmounts(r: SessionReport, rep: Report, lang: Lang): string[] {
+  return r.usageSemantics === 'unknown' ? ['–', '–'] : [fmtTok(r.totals.inputTokens, lang), money(r.totals.costUsdTicks, rep, lang)];
+}
+
+export function renderText(rep: Report, lang: Lang, opts: { maxSessions?: number; quiet?: boolean } = {}): string {
   const t = T[lang];
+  const notes = coverageNotes(rep, lang);
+  if (opts.quiet) return [t.title, ...notes, ...(rep.totals.turns ? headline(rep, lang).slice(0, 1) : [])].join('\n') + '\n';
   const L: string[] = [t.title, t.scope];
   if (rep.demo) L.push('*** ' + t.demo + ' ***');
-  L.push('');
-  if (!rep.totals.turns) { L.push(t.noData, '', t.disclaimer + ': ' + disclaimer(lang)); return L.join('\n') + '\n'; }
+  L.push(...notes, '');
+  if (!rep.totals.turns) { L.push(t.disclaimer + ': ' + disclaimer(lang)); return L.join('\n') + '\n'; }
   L.push(...headline(rep, lang), '');
   const now = nowLines(rep, lang);
   if (now.length) L.push(...now, '');
@@ -134,14 +149,15 @@ export function renderMarkdown(rep: Report, lang: Lang): string {
   const t = T[lang];
   const L: string[] = ['# ' + t.title, '', '> ' + t.scope, ''];
   if (rep.demo) L.push('> **' + t.demo + '**', '');
-  if (!rep.totals.turns) { L.push(t.noData, '', '## ' + t.disclaimer, '', disclaimer(lang), ''); return L.join('\n'); }
+  for (const note of coverageNotes(rep, lang)) L.push('> ' + note, '');
+  if (!rep.totals.turns) { L.push('## ' + t.disclaimer, '', disclaimer(lang), ''); return L.join('\n'); }
   for (const h of headline(rep, lang)) L.push('- ' + mdEsc(h));
   L.push('');
   const now = nowLines(rep, lang);
   if (now.length) L.push('## ' + t.nowTitle, '', ...now.slice(1).map((x) => '- ' + mdEsc(x)), '');
   L.push('## ' + t.topSessions, '');
   L.push('| # | ' + (lang === 'ja' ? '判定' : 'Verdict') + ' | ' + (lang === 'ja' ? 'プロジェクト' : 'Project') + ' | ID | ' + t.turns + ' | ' + t.input + ' | ' + t.apiEq + ' |', '|---|---|---|---|---|---|---|');
-  rep.sessions.forEach((r, i) => L.push('| ' + (i + 1) + ' | ' + VERDICT[lang][r.verdict] + ' | ' + mdEsc(r.project) + ' | ' + r.id8 + ' | ' + r.activeTurns + ' | ' + fmtTok(r.totals.inputTokens, lang) + ' | ' + money(r.totals.costUsdTicks, rep, lang) + ' |'));
+  rep.sessions.forEach((r, i) => L.push('| ' + (i + 1) + ' | ' + VERDICT[lang][r.verdict] + ' | ' + mdEsc(r.project) + ' | ' + r.id8 + ' | ' + r.activeTurns + ' | ' + sessionAmounts(r, rep, lang).join(' | ') + ' |'));
   L.push('');
   for (const r of rep.sessions.filter(flagged).slice(0, 10)) {
     L.push('### ' + mdEsc(r.project) + ' · ' + r.id8, '');
@@ -159,17 +175,17 @@ export function methodLines(rep: Report, lang: Lang): string[] {
   const H = rep.params.handoffTokens;
   if (lang === 'ja') return [
     '実測：入力・出力・キャッシュ・costUsdTicks（turn_completed.usage / usage.json）、文脈の大きさ（params._meta.totalTokens）。',
-    '計算：土台 = 呼び出し回数 × B（ターン1の最初の文脈の大きさ）、持ち越し = 呼び出し回数 × (ターン開始時の文脈 − B)、作業 = 入力 − 土台 − 持ち越し。',
-    '見積もり（切り替え）：X = 直前ターン終了時の文脈 − B − H、保守的な X = X − R（それまでに読んだファイルを読み直す分）。節約 = Σ(以後の各ターンの呼び出し回数 × X)。H = ' + H.toLocaleString('en-US') + '。',
-    'ドル：あなたのログの costUsdTicks に完全一致する単価を当てはめ、新しいセッションの最初はキャッシュなしとして (B + H) × キャッシュなし単価を差し引きます。100億 ticks = 1ドル。',
+    'B は最初のターンの文脈の大きさです。各ターンの入力のうち、呼び出し回数 × B までを土台、残りのうち呼び出し回数 × (開始時の文脈 − B) までを持ち越しとし、残りを作業に割り当てます。',
+    '切り替え時の削減上限は、直前の終了時と次の開始時の文脈のうち小さい方から B と引き継ぎ分 H を引いた量です。保守的な見積もりではファイルを読み直す分も引きます。各ターンの削減量は、実際の持ち越しから引き継ぎ分を引いた量が上限です。文脈の圧縮または記録の欠落があれば、そこで計算を止めます。H = ' + H.toLocaleString('en-US') + '。',
+    'ドル換算にはログの costUsdTicks から推定した単価か指定した単価を使います。新しいセッションの最初はキャッシュなしとして (B + H) × 切り替え先のモデルのキャッシュなし単価を差し引きます。100億 ticks = 1ドル。',
     '切り替え位置：保守的な節約が以後の入力の ' + rep.params.minSavingPct + '% 以上、かつ ' + rep.params.minSavingTokens.toLocaleString('en-US') + ' トークン以上になる最初のターン。',
     '急増日：使った日が7日以上あるとき、中央値 + 3.5 × 1.4826 × MAD 以上、かつ中央値の2倍以上、かつ50万トークン以上。',
   ];
   return [
     'Measured: input, output, cached tokens and costUsdTicks (turn_completed.usage / usage.json); context size (params._meta.totalTokens).',
-    'Derived: baseline = calls × B (first context size of turn 1), carried history = calls × (context at turn start − B), work = input − baseline − carried history.',
-    'Estimate (restart): X = context at the end of the previous turn − B − H; conservative X = X − R (files read so far, read again). Saved = Σ over later turns of (calls × X). H = ' + H.toLocaleString('en-US') + '.',
-    'Dollars: rates fitted exactly to your own costUsdTicks; the fresh session starts without cache, so (B + H) × uncached rate is subtracted. 10,000,000,000 ticks = $1.',
+    'B is the first context size of turn 1. Allocate up to calls × B to the baseline, then up to calls × (starting context − B) to carried history. The rest is work.',
+    'A restart can remove at most the smaller of the previous ending context and the next starting context, minus B and the hand-off H. The conservative estimate also deducts file re-reads. Savings are capped at paid history less the hand-off on each turn. Counting stops at compaction or a missing context counter. H = ' + H.toLocaleString('en-US') + '.',
+    'Use rates fitted to your costUsdTicks or supplied with --rates. A fresh session pays (B + H) × the restart model’s uncached rate. 10,000,000,000 ticks = $1.',
     'Restart point: first turn where the conservative saving is at least ' + rep.params.minSavingPct + '% of the later input and at least ' + rep.params.minSavingTokens.toLocaleString('en-US') + ' tokens.',
     'Spike day: with at least 7 active days, at least median + 3.5 × 1.4826 × MAD, 2× the median and 500,000 tokens.',
   ];
@@ -267,7 +283,7 @@ function cfTable(r: SessionReport, rep: Report, lang: Lang): string {
   const cf = r.counterfactual;
   if (!cf || !cf.candidates.length) return '';
   const ja = lang === 'ja';
-  const head = ja ? ['切り替え位置', '減らせる文脈/回', '減らせる入力（保守的〜楽観的）', '以後の入力に対して', 'API換算（保守的〜楽観的）'] : ['Fresh start before turn', 'Context removed per call', 'Input avoided (conservative–optimistic)', 'Of later input', 'API-eq. (conservative–optimistic)'];
+  const head = ja ? ['切り替え位置', '削減上限/回', '減らせる入力（保守的〜楽観的）', '以後の入力に対して', 'API換算（保守的〜楽観的）'] : ['Fresh start before turn', 'Maximum removed per call', 'Input avoided (conservative–optimistic)', 'Of later input', 'API-eq. (conservative–optimistic)'];
   const rows = cf.candidates.map((c) => '<tr' + (cf.firstWorthwhile?.N === c.N ? ' class="hl"' : '') + '><td>' + c.N + '</td><td>' + fmtTok(c.Xcons, lang) + '–' + fmtTok(c.X, lang) + '</td><td>≈' + fmtTok(c.savedTokensCons, lang) + '–' + fmtTok(c.savedTokens, lang) + '</td><td>' + fmtPct(c.pctCons) + '–' + fmtPct(c.pct) + '</td><td>' + (cf.dollarsShown && c.netTicksCons !== undefined ? '≈' + money(Math.max(0, c.netTicksCons), rep, lang) + '–' + money(Math.max(0, c.netTicks ?? 0), rep, lang) : '–') + '</td></tr>');
   return '<details><summary>' + (ja ? '切り替え位置ごとの見積もり（式は下の「計算方法」）' : 'Estimate for every restart point (formula under "Method")') + '</summary><table><thead><tr>' + head.map((h) => '<th>' + esc(h) + '</th>').join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table></details>';
 }
@@ -294,8 +310,8 @@ export function renderHtml(rep: Report, lang: Lang): string {
   const B: string[] = [];
   B.push('<h1>' + esc(t.title) + '</h1>', '<p class="scope">' + esc(t.scope) + '</p>');
   if (rep.demo) B.push('<p class="demo">' + esc(t.demo) + '</p>');
-  if (!x.turns) B.push('<p>' + esc(t.noData) + '</p>');
-  else {
+  for (const note of coverageNotes(rep, lang)) B.push('<p class="scope">' + esc(note) + '</p>');
+  if (x.turns) {
     B.push('<div class="cards">' + [
       [String(x.sessions), ja ? 'セッション' : 'sessions'], [fmtTok(x.inputTokens, lang), t.input], [fmtPct(100 * x.cacheRatio), ja ? 'キャッシュの割合' : 'cached share of input'], [money(x.costUsdTicks, rep, lang), t.apiEq + (ja ? '（請求額ではありません）' : ' (not your bill)')],
     ].map(([v, l]) => '<div class="card"><b>' + esc(v!) + '</b><span>' + esc(l!) + '</span></div>').join('') + '</div>');
@@ -307,7 +323,7 @@ export function renderHtml(rep: Report, lang: Lang): string {
     const thead = '<table><thead><tr><th>#</th><th>' + (ja ? '判定' : 'Verdict') + '</th><th>' + (ja ? 'プロジェクト' : 'Project') + '</th><th>ID</th><th>' + esc(t.turns) + '</th><th>' + esc(t.input) + '</th><th>' + esc(t.apiEq) + '</th><th>' + (ja ? '節約できた見込み' : 'Avoidable (estimate)') + '</th></tr></thead><tbody>';
     const judged = rep.sessions.filter((r) => r.verdict !== 'not-enough-data');
     const rest = rep.sessions.filter((r) => r.verdict === 'not-enough-data');
-    const rowsOf = (list: SessionReport[], start: number) => list.slice(0, 200).map((r, i) => { const c = r.counterfactual?.firstWorthwhile; return '<tr><td>' + (start + i + 1) + '</td><td>' + esc(VERDICT[lang][r.verdict]) + '</td><td>' + esc(r.project) + (r.title ? '<br><span class="muted">' + esc(r.title) + '</span>' : '') + '</td><td>' + esc(r.id8) + '</td><td>' + r.activeTurns + '</td><td>' + fmtTok(r.totals.inputTokens, lang) + '</td><td>' + money(r.totals.costUsdTicks, rep, lang) + '</td><td>' + (c ? '≈' + fmtTok(c.savedTokensCons, lang) + '–' + fmtTok(c.savedTokens, lang) + ' (' + (ja ? 'ターン' + c.N + 'の前' : 'before turn ' + c.N) + ')' : '–') + '</td></tr>'; }).join('');
+    const rowsOf = (list: SessionReport[], start: number) => list.slice(0, 200).map((r, i) => { const c = r.counterfactual?.firstWorthwhile; return '<tr><td>' + (start + i + 1) + '</td><td>' + esc(VERDICT[lang][r.verdict]) + '</td><td>' + esc(r.project) + (r.title ? '<br><span class="muted">' + esc(r.title) + '</span>' : '') + '</td><td>' + esc(r.id8) + '</td><td>' + r.activeTurns + '</td><td>' + sessionAmounts(r, rep, lang).map(esc).join('</td><td>') + '</td><td>' + (c ? '≈' + fmtTok(c.savedTokensCons, lang) + '–' + fmtTok(c.savedTokens, lang) + ' (' + (ja ? 'ターン' + c.N + 'の前' : 'before turn ' + c.N) + ')' : '–') + '</td></tr>'; }).join('');
     if (judged.length) B.push(thead + rowsOf(judged, 0) + '</tbody></table>');
     if (rest.length) B.push('<details' + (judged.length ? '' : ' open') + '><summary>' + esc(ja ? '判定できるデータが足りないセッション ' + rest.length + '件（1ターンだけ、など）' : rest.length + ' session(s) with too little data to judge (for example only one turn)') + '</summary>' + thead + rowsOf(rest, judged.length) + '</tbody></table></details>');
     if (rest.length > 200 || judged.length > 200) B.push('<p class="muted">' + esc(ja ? '各一覧は200件まで表示しています。全件はJSONレポートにあります。' : 'Each list shows up to 200 sessions. The JSON report has all of them.') + '</p>');

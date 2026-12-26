@@ -68,7 +68,7 @@ export function fitRatesByModel(sessions: Session[]): Record<string, Rates> {
   const rows = new Map<string, Row[]>();
   for (const s of sessions) for (const t of s.turns) {
     const u = t.usage;
-    if (!u) continue;
+    if (!u || s.usageSemantics === 'unknown') continue;
     const entries = Object.entries(u.byModel);
     const list = entries.length ? entries : [['unknown', u] as const];
     for (const [k, c] of list) {
@@ -83,7 +83,7 @@ export function fitRatesByModel(sessions: Session[]): Record<string, Rates> {
 
 export function parseRatesOption(v: string): Rates | null {
   const p = v.split(',').map((x) => Number(x.trim()));
-  if (p.length !== 3 || p.some((x) => !(x > 0))) return null;
+  if (p.length !== 3 || p.some((x) => !Number.isFinite(x) || !(x > 0))) return null;
   return { uncached: p[0]!, cached: p[1]!, output: p[2]!, source: 'override', rows: 0, maxRelResidual: 0 };
 }
 

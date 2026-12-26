@@ -104,6 +104,40 @@ test('usage.json from another session is ignored', () => {
   assert.ok(s.warnings.some((w) => /another session/.test(w)));
 });
 
+test('numbered usage.json rows recover missing usage without shifting later turns', () => {
+  const a = usage(300000, 120000, 200, 4), b = usage(40000, 10000, 300, 2), c = usage(70000, 20000, 100, 3);
+  const log = new Log().user('a').think(15000).done(a).user('b').think(20000).done().user('c').think(25000).done(c);
+  const parse = (turns) => parseText(log.text(), { usageJson: { turns } });
+  const rows = [a, b, c].map((u, i) => ({ turnNumber: i + 1, ...u }));
+  const recovered = parse([rows[2], rows[0], rows[1]]);
+  assert.equal(recovered.usageSource, 'usage.json');
+  assert.deepEqual(recovered.turns.map((t) => t.usage.inputTokens), [300000, 40000, 70000]);
+  assert.equal(analyze([recovered], P).totals.inputTokens, 410000);
+  for (const broken of [[a, b], [rows[0], rows[0], rows[2]], [a, rows[1], c], [a, { ...b, costUsdTicks: -1 }, c]]) {
+    const s = parse(broken);
+    assert.equal(s.usageSemantics, 'unknown');
+    assert.deepEqual(s.turns.map((t) => t.usage?.inputTokens), [300000, undefined, 70000]);
+  }
+});
+
+test('a session total reconciles cumulative side rows and rejects impossible deltas', () => {
+  const first = usage(20000, 5000, 200, 1);
+  const total = usage(50000, 20000, 300, 2);
+  const parse = (end) => {
+    const log = new Log().user('a').think(15000).done(first).user('b').think(20000).done(end);
+    return parseText(log.text(), { usageJson: { turns: [first, end], session: end } });
+  };
+  const s = parse(total);
+  assert.equal(s.usageSemantics, 'cumulative-converted');
+  assert.equal(s.turns[1].usage.inputTokens, 30000);
+  assert.equal(analyze([s], P).totals.costUsdTicks, total.costUsdTicks);
+  for (const invalid of [{ outputTokens: 180, reasoningTokens: 170 }, { cachedReadTokens: 39000 }, { reasoningTokens: 280 }, { modelCalls: 0 }]) {
+    const bad = parse({ ...total, ...invalid });
+    assert.equal(bad.usageSemantics, 'unknown');
+    assert.equal(analyze([bad], P).inputs.uncertainSessions, 1);
+  }
+});
+
 test('images: ACP image blocks are counted with their byte size; unknown large base64 is reported', () => {
   const img = 'A'.repeat(4000);
   const log = new Log().user('see', [{ type: 'text', text: 'see' }, { type: 'image', mimeType: 'image/png', data: img }]).say('x', 1000).think(15000)
@@ -141,6 +175,8 @@ test('number formats (EN/JA) and money', () => {
   assert.equal(fmtTok(1234, 'en'), '1,234');
   assert.equal(fmtTok(56789, 'en'), '56.8k');
   assert.equal(fmtTok(3417127, 'en'), '3.42M');
+  assert.equal(fmtTok(100_000_000, 'en'), '100M');
+  assert.equal(fmtTok(1_000_000_000, 'en'), '1000M');
   assert.equal(fmtTok(3417127, 'ja'), '342万');
   assert.equal(fmtTok(56789, 'ja'), '5.7万');
   assert.equal(fmtUsd(0.0276), '$0.03');
