@@ -6,7 +6,6 @@ import type { Lang } from './i18n.js';
 import { mask } from './mask.js';
 import type { Session } from './model.js';
 import { parseText } from './parse.js';
-import { fitRatesByModel } from './rates.js';
 import { renderHtml, renderJson, renderMarkdown } from './report.js';
 import { demoFiles } from './synth.js';
 import { UsageError } from './util.js';
@@ -48,7 +47,8 @@ export function buildReport(sessions: Session[], p: Params, opts: { demo?: boole
   if (opts.now) {
     const newest = [...rep.sessions].sort((a, b) => (b.lastActiveMs ?? 0) - (a.lastActiveMs ?? 0) || a.id.localeCompare(b.id))[0];
     const s = newest && sessions.find((x) => x.meta.id === newest.id);
-    if (newest && s) rep.now = nowCheck(newest, p.ratesOverride ? {} : fitRatesByModel(sessions), p, s);
+    if (newest && s) rep.now = nowCheck(newest, rep.rates, p, s);
+    if (newest && !rep.now) rep.nowUnavailable = true;
   }
   return rep;
 }

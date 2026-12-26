@@ -7,7 +7,7 @@ export function fmtTok(n: number, lang: Lang): string {
     if (a >= 1e4) return (n / 1e4).toFixed(a >= 1e6 ? 0 : 1).replace(/\.0$/, '') + '万';
     return Math.round(n).toLocaleString('en-US');
   }
-  if (a >= 1e6) return (n / 1e6).toFixed(a >= 1e8 ? 0 : 2).replace(/\.?0+$/, '') + 'M';
+  if (a >= 1e6) return Number((n / 1e6).toFixed(a >= 1e8 ? 0 : 2)) + 'M';
   if (a >= 1e4) return (n / 1e3).toFixed(a >= 1e5 ? 0 : 1).replace(/\.0$/, '') + 'k';
   return Math.round(n).toLocaleString('en-US');
 }
@@ -40,6 +40,8 @@ export const T = {
     scope: 'Scope: local Grok Build sessions on this computer only. This is NOT your Grok Bot / Ultra weekly pool % (that number is not stored on your computer).',
     demo: 'SAMPLE DATA — not your usage',
     summary: (s: number, t: number) => s + ' session(s), ' + t + ' turn(s)',
+    uncertain: (n: number) => 'Excluded ' + n + ' session(s) from totals and forecasts. Per-turn usage could not be verified. Keep usage.json beside updates.jsonl.',
+    nowUnavailable: 'No forecast for the newest session. The latest turn needs complete usage and context counters.',
     input: 'input tokens', cached: 'cached', output: 'output tokens', apiEq: 'API-equivalent',
     whereWent: 'Where the input tokens went',
     parts: { baseline: 'baseline (system prompt + tools, re-sent on every call)', history: 'carried history (earlier turns re-sent)', work: 'work in the turn (tool outputs, thinking)' },
@@ -84,6 +86,8 @@ export const T = {
     scope: '対象：このパソコンにある Grok Build のセッションだけです。Grok Bot / Ultra の「週間プールの何％」ではありません（その数字はパソコンに保存されていません）。',
     demo: 'サンプルデータです（あなたの利用状況ではありません）',
     summary: (s: number, t: number) => 'セッション ' + s + '件・' + t + 'ターン',
+    uncertain: (n: number) => 'ターン別の使用量を確認できないセッション ' + n + '件を集計・予測から除外しました。usage.json と updates.jsonl を同じフォルダーに置いてください。',
+    nowUnavailable: '最新セッションの予測には、直近のターンの使用量と文脈の記録が必要です。',
     input: '入力トークン', cached: 'キャッシュ', output: '出力トークン', apiEq: 'API換算',
     whereWent: '入力トークンの内訳',
     parts: { baseline: '土台（システムプロンプトとツール定義。毎回送られる）', history: '持ち越し（それまでの会話の送り直し）', work: 'そのターンの作業（ツール出力・思考）' },

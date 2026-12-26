@@ -27,6 +27,7 @@ test('usage errors exit 3', () => {
   assert.equal(run(['--tz', 'Mars/Base']).status, 3);
   assert.equal(run(['--fx-label', 'EUR', FIX]).status, 3);
   assert.equal(run(['--rates', '1,2', FIX]).status, 3);
+  assert.equal(run(['--rates', '1,2,Infinity', FIX]).status, 3);
   assert.equal(run(['/definitely/not/here']).status, 3);
   assert.equal(run([]).status, 3, 'no ~/.grok/sessions folder');
   assert.equal(run(['--demo', FIX]).status, 3);
@@ -92,6 +93,32 @@ test('exit codes for --fail-on and --now', () => {
 test('no usable data exits 2', () => {
   const empty = tmpdir();
   assert.equal(run([empty]).status, 2);
+});
+
+test('unverified usage cannot trigger --fail-on or a stale --now forecast, even with --rates', () => {
+  const cwd = tmpdir();
+  const folder = path.join(cwd, 'sessions');
+  const bad = synthSession({ ...demoSpecs()[0], id: 'unknown', cumulativeUsage: true, omitUsageJson: true });
+  writeSession(folder, bad);
+  const args = [folder, '--fail-on', 'restart', '--rates', '20000,5000,60000', '--json', '-', '--quiet'];
+  const solo = run(args, { cwd });
+  assert.equal(solo.status, 2);
+  assert.match(solo.stderr, /Excluded 1 session/);
+  assert.equal(JSON.parse(solo.stdout).inputs.uncertainSessions, 1);
+  writeSession(folder, synthSession(demoSpecs()[2]));
+  const mixed = run([...args, '--md', 'out.md', '--html', 'out.html', '--lang', 'ja'], { cwd });
+  assert.equal(mixed.status, 0, mixed.stderr);
+  const report = JSON.parse(mixed.stdout);
+  assert.equal(report.inputs.sessions, 2);
+  assert.equal(report.totals.sessions, 1);
+  for (const text of [mixed.stderr, ...['out.md', 'out.html'].map((file) => readFileSync(path.join(cwd, file), 'utf8'))]) {
+    assert.match(text, /1件を集計・予測から除外/);
+    assert.doesNotMatch(text, /3832万/);
+  }
+  const now = run([...args, '--now'], { cwd });
+  assert.equal(now.status, 2);
+  assert.match(now.stderr, /No forecast/);
+  assert.equal(JSON.parse(now.stdout).nowUnavailable, true);
 });
 
 test('default folder from GROK_HOME, --latest, --session, --since/--until', () => {

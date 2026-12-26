@@ -10,11 +10,11 @@ Works offline. No API key, no paid service, no runtime dependencies. MIT license
 
 ## How this was built (Grok Bot scope)
 
-pool-gauge was built with **Grok Bot**, xAI's AI assistant, working in its own Linux workspace.
+The original version of pool-gauge was built with **Grok Bot**, xAI's AI assistant, working in its own Linux workspace.
 
-- **Done by Grok Bot:** the log-format research (fields read from real Grok Build logs and the documentation bundled with the Grok CLI), the code in `src/`, the 55 automated tests (17 unit, 17 synthetic multi-turn and edge-case, 14 command-line, 5 guided-mode, 2 documentation checks), the demo data generator, the guided mode (`npm start`), the beginner guides in English and Japanese, these READMEs and the GitHub Actions CI on Ubuntu, Windows and macOS.
+- **Original work by Grok Bot:** the log-format research (fields read from real Grok Build logs and the documentation bundled with the Grok CLI), the code in `src/`, the first 55 automated tests (17 unit, 17 synthetic multi-turn and edge-case, 14 command-line, 5 guided-mode, 2 documentation checks), the demo data generator, the guided mode (`npm start`), the beginner guides in English and Japanese, these READMEs and the GitHub Actions CI on Ubuntu, Windows and macOS.
 - **Done by the project owner, outside Grok Bot:** the request for the tool, and the review and approval of each step before publishing.
-- **Who has used it so far: only us.** We ran it on the development machine's own **93 real Grok Build sessions**: all read without errors, the rates read from them matched every turn exactly, and no text from the logs appeared in any report. **All 93 were single-turn sessions**, so the multi-turn parts (growth across turns, cache drops between turns, the restart estimate) have been **verified on realistic synthetic sessions only**, not yet on a real long session. We have no outside users to report.
+- **Original verification.** We ran it on the development machine's own **93 real Grok Build sessions**: all read without errors, the rates read from them matched every turn exactly, and no text from the logs appeared in any report. **All 93 were single-turn sessions**, so the multi-turn parts (growth across turns, cache drops between turns, the restart estimate) have been **verified on realistic synthetic sessions only**, not yet on a real long session. The follow-up tests for incomplete logs, cumulative counters and restart limits use synthetic data only.
 
 Project home: [proofgauge.github.io](https://proofgauge.github.io/) · GitHub: [github.com/proofgauge](https://github.com/proofgauge) · X: [@proofgauge](https://x.com/proofgauge)
 
@@ -52,7 +52,8 @@ You need **Node.js** 20 or newer (Node.js runs JavaScript programs outside a bro
 ```sh
 git clone https://github.com/proofgauge/pool-gauge.git
 cd pool-gauge
-npm install            # also builds dist/
+npm ci                 # also builds dist/
+npm test               # builds and checks synthetic sessions only
 node dist/cli.js --demo
 ```
 
@@ -79,14 +80,20 @@ node dist/cli.js --explain cache          # plain-language words
 | `--fail-on none\|restart\|heavy\|spike\|any` | Exit 1 when found (default none). |
 | `--demo`, `-i` / `--interactive` | Demo and guided mode (both exit 0 when they ran). |
 
-**Exit codes:** `0` OK · `1` ATTENTION (`--fail-on` matched, or `--now` above `--warn-carry`) · `2` no usable usage data · `3` usage or input error.
+**Exit codes:** `0` OK · `1` ATTENTION (`--fail-on` matched, or `--now` at or above `--warn-carry`) · `2` no verified input usage or `--now` unavailable · `3` usage or input error.
 
 **As a library:** `import { analyze, loadSession, renderHtml } from 'pool-gauge'`. The JSON report has `schemaVersion: 1` and a `basis` map that says which numbers are measured, derived or estimated.
+
+## When a session is excluded
+
+Keep `usage.json` beside `updates.jsonl`. Complete side rows can restore missing counters. If the tool cannot distinguish per-turn from cumulative usage, it leaves that session out of totals, windows, spike detection, fitted rates and predictions. This also applies with `--rates`. The warning remains visible with `--quiet`.
+
+JSON reports count excluded sessions in `inputs.uncertainSessions`. Check `sessions[].usageSemantics` before using session-level data. With `unknown`, counters and subtotals are raw and may double-count. For combined usage, use the top-level `totals`.
 
 ## How the numbers are made
 
 - **Measured** (read from the log): input, output, cached and reasoning tokens, model calls and `costUsdTicks` per turn (`turn_completed.usage` / `usage.json`), and the context size (`params._meta.totalTokens`).
-- **Derived** (exact arithmetic): the baseline / carried / work split, cache share, and the rates: pool-gauge fits uncached, cached and output rates to **your own** `costUsdTicks` (10,000,000,000 ticks = $1, as documented for `grok usage`). On the 93 real sessions the fit was exact: $2.00 / $0.50 / $6.00 per million tokens for `grok-4.7-build`. If the fit is not exact, dollar estimates are hidden.
+- **Derived** (exact arithmetic): the baseline / carried / work split, cache share, and the rates: pool-gauge fits uncached, cached and output rates to **your own** `costUsdTicks` (10,000,000,000 ticks = $1, as documented for `grok usage`). On the 93 real sessions the fit was exact: $2.00 / $0.50 / $6.00 per million tokens for `grok-4.7-build`. The maximum allowed relative error per row is 0.5%.
 - **Estimate** (marked ≈, with the formula): restart savings, carry costs, the `--now` projection. Formulas: [docs/method.md](docs/method.md).
 
 ## Privacy

@@ -33,14 +33,14 @@ const HELP = [
   '  --handoff-tokens <n>      size of the note you would paste into a fresh session (default 3000)',
   '  --min-saving-pct <n>      restart point: saving at least n% of later input (default 25)',
   '  --min-saving-tokens <n>   restart point: and at least n tokens (default 100000)',
-  '  --warn-carry <n>          --now warns above n carried tokens (default 60000)',
+  '  --warn-carry <n>          --now warns at or above n carried tokens (default 60000)',
   '  --rates <u,c,o>           override rates in costUsdTicks per token (default: read from your logs)',
   '  --fx <rate> [--fx-label <text>]   also show money in your currency, at YOUR rate per 1 USD',
   '  --tz <IANA zone>          time zone for days (default: this computer)',
   '  --lang <en|ja>  --show-titles  --quiet  --no-color',
   '  --fail-on <none|restart|heavy|spike|any>   exit 1 when found (default none)',
   '',
-  'Exit codes: 0 OK | 1 ATTENTION (--fail-on matched, or --now above --warn-carry) | 2 no usable usage data | 3 usage or input error',
+  'Exit codes: 0 OK | 1 ATTENTION (--fail-on matched, or --now at or above --warn-carry) | 2 no verified usage or --now unavailable | 3 usage or input error',
   'Offline. No API key. Secrets and home paths are masked in all output. Session titles are hidden unless --show-titles.',
 ].join('\n');
 
@@ -135,10 +135,8 @@ export async function main(argv: string[], io: CliIO, stdio?: { input: NodeJS.Re
       sessions = r.sessions; skipped = r.skipped;
     }
     const rep = buildReport(sessions, p, { demo, now, skipped });
-    const text = renderText(rep, lang);
     const say = jsonStdout ? io.err : io.out;
-    if (quiet) say(text.split('\n').slice(0, 1).concat(text.split('\n').filter((l) => /^(\d+ session|セッション )/.test(l))).join('\n') + '\n');
-    else say(text);
+    say(renderText(rep, lang, { quiet }));
     if (jsonStdout) io.out(renderJson(rep));
     if (reports.length) {
       const dir = path.resolve(io.cwd, out || 'pool-gauge-report');
@@ -150,7 +148,7 @@ export async function main(argv: string[], io: CliIO, stdio?: { input: NodeJS.Re
       if (!quiet) say((lang === 'ja' ? 'レポートを保存しました：' : 'Reports saved:') + '\n' + files.map((f) => '  ' + mask(f)).join('\n') + '\n');
     }
     if (demo) return 0;
-    if (!rep.totals.turns || !rep.sessions.some((s) => s.totals.inputTokens > 0)) return 2;
+    if (!rep.totals.inputTokens || rep.nowUnavailable) return 2;
     if (now && rep.now?.warn) return 1;
     const anyRestart = rep.sessions.some((s) => s.verdict === 'restart');
     const anyHeavy = anyRestart || rep.sessions.some((s) => s.verdict === 'heavy');
