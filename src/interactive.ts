@@ -6,7 +6,7 @@ import { defaultSessionsDir } from './discover.js';
 import type { Lang } from './i18n.js';
 import { mask } from './mask.js';
 import { renderText } from './report.js';
-import { buildReport, demoSessions, loadSessions, writeReport } from './run.js';
+import { buildReport, demoSessions, loadSessions, writeReports, type Kind } from './run.js';
 import { UsageError } from './util.js';
 
 export interface InteractiveOptions { input: NodeJS.ReadableStream; output: NodeJS.WritableStream; env: NodeJS.ProcessEnv; cwd: string; lang?: Lang; params: Params }
@@ -133,12 +133,13 @@ async function wizard(o: InteractiveOptions): Promise<number> {
   const outDir = path.resolve(o.cwd, cleanPath(outAns) || defOut);
   w(t.running + '\n\n');
   try {
-    const sessions = mode === 'demo' ? demoSessions() : (await loadSessions(target, { max: 500, latest: false }, o.env)).sessions;
-    const rep = buildReport(sessions, o.params, { demo: mode === 'demo', now: mode === 'now' });
+    const data = mode === 'demo' ? { sessions: demoSessions(), inputs: [], skipped: [] }
+      : await loadSessions(target, { max: 500, latest: false }, o.env);
+    const rep = buildReport(data.sessions, o.params, { demo: mode === 'demo', now: mode === 'now', skipped: data.skipped });
     w(renderText(rep, lang) + '\n');
-    const html = await writeReport(rep, 'html', path.join(outDir, 'report.html'), lang);
-    await writeReport(rep, 'md', path.join(outDir, 'report.md'), lang);
-    await writeReport(rep, 'json', path.join(outDir, 'report.json'), lang);
+    const kinds: Kind[] = ['html', 'md', 'json'];
+    const destinations = kinds.map(kind => ({ kind, file: path.join(outDir, 'report.' + kind) }));
+    const [html] = await writeReports(rep, destinations, lang, data.inputs);
     w(t.open + '\n  ' + mask(html) + '\n\n' + t.exitNote + '\n');
     return 0;
   } catch (e) {

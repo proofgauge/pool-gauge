@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { DEFAULT_PARAMS, type Params } from './analyze.js';
 import { GLOSSARY, type Lang } from './i18n.js';
 import { runInteractive } from './interactive.js';
 import { mask } from './mask.js';
 import { parseRatesOption } from './rates.js';
 import { renderJson, renderText } from './report.js';
-import { buildReport, demoSessions, loadSessions, writeReport, type Kind } from './run.js';
+import { buildReport, demoSessions, loadSessions, writeReports, type Kind } from './run.js';
 import { UsageError } from './util.js';
 import { VERSION } from './version.js';
 
@@ -51,14 +52,34 @@ export function detectLang(env: NodeJS.ProcessEnv): Lang {
   return /^ja/i.test(v) ? 'ja' : 'en';
 }
 function validTz(tz: string): boolean { try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true; } catch { return false; } }
-function dateMs(v: string, flag: string, tz: string): number {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new UsageError(flag + ' needs a date like 2026-12-01');
-  const utc = Date.parse(v + 'T00:00:00Z');
-  // shift so that the date is midnight in the chosen time zone
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, hour12: false, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }).formatToParts(new Date(utc));
-  const get = (k: string) => Number(parts.find((p) => p.type === k)?.value);
-  const asUtc = Date.UTC(get('year'), get('month') - 1, get('day'), get('hour') % 24, get('minute'));
-  return utc - (asUtc - utc);
+function dayBoundary(value: string, flag: string, tz: string, after = false): number {
+  const utc = Date.parse(value + 'T00:00:00Z');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !Number.isFinite(utc) ||
+      new Date(utc).toISOString().slice(0, 10) !== value || value.startsWith('0000-')) {
+    throw new UsageError(flag + ' needs a valid date like 2026-12-01');
+  }
+  const format = new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, calendar: 'gregory', numberingSystem: 'latn', year: 'numeric', month: '2-digit', day: '2-digit',
+  });
+  const localDay = (ms: number): number => {
+    const parts = format.formatToParts(ms);
+    const read = (type: string) => Number(parts.find(p => p.type === type)!.value);
+    return read('year') * 10000 + read('month') * 100 + read('day');
+  };
+  // Locate the first instant in (or after) the requested local calendar day.
+  // Either midnight may be missing and the two UTC offsets can differ.
+  const wanted = Number(value.replaceAll('-', ''));
+  let low = utc - 36 * 3600000, high = utc + 60 * 3600000;
+  while (low < high) {
+    const mid = low + Math.floor((high - low) / 2);
+    const day = localDay(mid);
+    if (day < wanted || (after && day === wanted)) low = mid + 1;
+    else high = mid;
+  }
+  if (localDay(after ? low - 1 : low) !== wanted) {
+    throw new UsageError(flag + ' does not exist in the selected time zone');
+  }
+  return low;
 }
 
 export function explain(term: string | undefined, lang: Lang): string {
@@ -110,7 +131,7 @@ export async function main(argv: string[], io: CliIO, stdio?: { input: NodeJS.Re
       else if (a === '--min-saving-tokens') p.minSavingTokens = int(0);
       else if (a === '--warn-carry') p.warnCarry = int(1);
       else if (a === '--rates') { const r = parseRatesOption(next()); if (!r) throw new UsageError('--rates needs three positive numbers: uncached,cached,output (costUsdTicks per token)'); p.ratesOverride = r; }
-      else if (a === '--fx') { const n = Number(next()); if (!(n > 0)) throw new UsageError('--fx needs a positive number: your currency per 1 USD'); p.fx = n; }
+      else if (a === '--fx') { const n = Number(next()); if (!Number.isFinite(n) || n <= 0) throw new UsageError('--fx needs a positive number: your currency per 1 USD'); p.fx = n; }
       else if (a === '--fx-label') p.fxLabel = next().slice(0, 8);
       else if (a === '--tz') { const v = next(); if (!validTz(v)) throw new UsageError('unknown time zone: ' + v); p.tz = v; }
       else if (a === '--fail-on') { const v = next(); if (!['none', 'restart', 'heavy', 'spike', 'any'].includes(v)) throw new UsageError('--fail-on must be none, restart, heavy, spike or any'); failOn = v; }
@@ -122,17 +143,20 @@ export async function main(argv: string[], io: CliIO, stdio?: { input: NodeJS.Re
     if (targets.length > 1) throw new UsageError('give one file or folder at a time');
     if (demo && targets.length) throw new UsageError('--demo does not take a path');
     if (p.fxLabel && !p.fx) throw new UsageError('--fx-label needs --fx');
-    let sinceMs = since ? dateMs(since, '--since', p.tz) : undefined;
-    const untilMs = until ? dateMs(until, '--until', p.tz) + 86_400_000 : undefined;
+    let sinceMs = since ? dayBoundary(since, '--since', p.tz) : undefined;
+    const untilMs = until ? dayBoundary(until, '--until', p.tz, true) : undefined;
+    if (sinceMs !== undefined && untilMs !== undefined && sinceMs >= untilMs) {
+      throw new UsageError('--since must not be later than --until');
+    }
     if (days) sinceMs = Math.max(sinceMs ?? 0, Date.now() - days * 86_400_000);
-    let sessions; let skipped: Array<{ file: string; reason: string }> = [];
+    let sessions; let inputs: string[] = []; let skipped: Array<{ file: string; reason: string }> = [];
     if (demo) {
       sessions = demoSessions();
       if (!reports.length) reports.push({ kind: 'html' }, { kind: 'md' }, { kind: 'json' });
       if (!out) out = 'pool-gauge-demo-report';
     } else {
       const r = await loadSessions(targets[0] ? path.resolve(io.cwd, targets[0]) : undefined, { max, latest, sessionPrefix, sinceMs, untilMs }, io.env);
-      sessions = r.sessions; skipped = r.skipped;
+      sessions = r.sessions; skipped = r.skipped; inputs = r.inputs;
     }
     const rep = buildReport(sessions, p, { demo, now, skipped });
     const say = jsonStdout ? io.err : io.out;
@@ -140,11 +164,10 @@ export async function main(argv: string[], io: CliIO, stdio?: { input: NodeJS.Re
     if (jsonStdout) io.out(renderJson(rep));
     if (reports.length) {
       const dir = path.resolve(io.cwd, out || 'pool-gauge-report');
-      const files: string[] = [];
-      for (const r of reports) {
-        const name = r.kind === 'html' ? 'report.html' : r.kind === 'md' ? 'report.md' : 'report.json';
-        files.push(await writeReport(rep, r.kind, r.file ? path.resolve(io.cwd, r.file) : path.join(dir, name), lang));
-      }
+      const destinations = reports.map(({ kind, file }) => ({
+        kind, file: file ? path.resolve(io.cwd, file) : path.join(dir, 'report.' + kind),
+      }));
+      const files = await writeReports(rep, destinations, lang, inputs);
       if (!quiet) say((lang === 'ja' ? 'レポートを保存しました：' : 'Reports saved:') + '\n' + files.map((f) => '  ' + mask(f)).join('\n') + '\n');
     }
     if (demo) return 0;
@@ -162,7 +185,13 @@ export async function main(argv: string[], io: CliIO, stdio?: { input: NodeJS.Re
   }
 }
 
-const isMain = (() => { try { return import.meta.url === pathToFileURL(process.argv[1] || '').href; } catch { return false; } })();
+// npm exposes the executable through a symlink on Unix. Node resolves
+// import.meta.url to its target but keeps the link name in argv[1].
+const isMain = (() => {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch { return false; }
+})();
 if (isMain) {
   for (const st of [process.stdout, process.stderr]) st.on('error', (e: NodeJS.ErrnoException) => { if (e.code === 'EPIPE') process.exit(process.exitCode ?? 0); throw e; });
   main(process.argv.slice(2), { out: (s) => process.stdout.write(s), err: (s) => process.stderr.write(s), env: process.env, cwd: process.cwd() })

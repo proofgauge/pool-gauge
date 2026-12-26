@@ -109,3 +109,16 @@ pool-gauge is provided as is, without warranty. Log formats, technology and pric
 ## License
 
 [MIT](LICENSE)
+
+## Local dates and daylight saving
+
+`--since` and `--until` both include the given calendar day in `--tz`.
+Selection uses the last turn of each session and includes the whole session.
+A local day can have 23 or 25 hours, or a half-hour offset change. Invalid,
+skipped or reversed dates return exit code 3. `--days` is a rolling window
+of 24-hour periods and can narrow a calendar range.
+
+Use distinct paths for reports. The CLI reserves session logs and side files,
+stages the reports beside their destinations and rolls back failed replacements.
+Allow room for both versions. Keep any hidden `.pool-gauge-` directories if
+recovery fails. Use only one writer per destination at a time.

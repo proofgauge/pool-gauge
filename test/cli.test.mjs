@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, readdirSync, symlinkSync, existsSync, readFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { synthSession, demoSpecs } from '../dist/index.js';
-import { tmpdir, writeSession } from './helpers.mjs';
+import { Log, tmpdir, writeSession } from './helpers.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.join(here, '..', 'dist', 'cli.js');
@@ -189,4 +189,85 @@ test('explicit report file names', () => {
 test('--quiet prints a short summary', () => {
   const r = run([FIX, '--quiet']);
   assert.ok(r.stdout.trim().split('\n').length <= 3, r.stdout);
+});
+
+test('date selection rejects impossible days, reversed ranges and non-finite FX', () => {
+  for (const options of [
+    ['--until', '2026-02-29'], ['--since', '2026-13-01'],
+    ['--since', '2027-01-01', '--until', '2026-12-31'],
+    ['--until', '2011-12-30', '--tz', 'Pacific/Apia'], ['--fx', 'Infinity'],
+  ]) {
+    const result = run([...options, FIX]);
+    assert.equal(result.status, 3);
+    assert.doesNotMatch(result.stderr, /internal error/i);
+  }
+});
+
+test('inclusive local dates cover 23 and 25 hour days and fractional offsets', () => {
+  for (const [zone, day, start, hours] of [
+    ['America/New_York', '2026-03-08', '2026-03-08T05:00:00Z', 23],
+    ['America/New_York', '2026-11-01', '2026-11-01T04:00:00Z', 25],
+    ['Asia/Kathmandu', '2026-02-10', '2026-02-09T18:15:00Z', 24],
+    ['Australia/Lord_Howe', '2026-10-04', '2026-10-03T13:30:00Z', 23.5],
+  ]) {
+    const folder = tmpdir();
+    const first = Date.parse(start), end = first + hours * 3600000;
+    for (const [project, last] of Object.entries({ before: first - 1, opening: first, closing: end - 1, after: end })) {
+      const log = new Log('session-' + project);
+      log.t = last - 3000;
+      log.user('hello').say('ok', 100).done({ input_tokens: 100, output_tokens: 8 });
+      writeSession(folder, { dir: project + '/' + log.id, files: { 'updates.jsonl': log.text() } });
+    }
+    const result = run([folder, '--since', day, '--until', day, '--tz', zone, '--json', '-']);
+    assert.ok(result.stdout, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).sessions.map(s => s.project).sort(), ['closing', 'opening'], zone);
+  }
+});
+
+test('npm-style executable links run the CLI once', { skip: process.platform === 'win32' }, () => {
+  const link = path.join(tmpdir(), 'pool-gauge');
+  symlinkSync(CLI, link);
+  const r = spawnSync(process.execPath, [link, '--version'], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trim(), JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version);
+});
+
+test('report files cannot replace an input, a side file or each other', () => {
+  const dir = tmpdir();
+  const log = new Log('synthetic').user('hello').say('ok', 100).done({ input_tokens: 100, output_tokens: 8 });
+  const root = writeSession(dir, { dir: 'session', files: {
+    'updates.jsonl': log.text(), 'usage.json': '{}', 'input.json': log.text(),
+  } });
+  for (const args of [
+    ['.', '--json', 'usage.json'], ['input.json', '--json', 'input.json'],
+    ['.', '--json', 'signals.json'], ['.', '--json', 'out.json', '--json', './out.json'],
+  ]) {
+    const r = run(args, { cwd: root });
+    assert.equal(r.status, 3, r.stderr);
+    assert.match(r.stderr, /distinct/);
+    assert.deepEqual(readdirSync(root).sort(), ['input.json', 'updates.jsonl', 'usage.json']);
+    assert.equal(readFileSync(path.join(root, 'input.json'), 'utf8'), log.text());
+    assert.equal(readFileSync(path.join(root, 'usage.json'), 'utf8'), '{}');
+  }
+});
+
+test('an interrupted save restores the old output and removes new reports', async (t) => {
+  const { promises: fs } = await import('node:fs');
+  const { main } = await import('../dist/cli.js');
+  const cwd = tmpdir();
+  const out = path.join(cwd, 'reports');
+  mkdirSync(out);
+  const prev = path.join(out, 'report.html');
+  writeFileSync(prev, 'older');
+  const rename = fs.rename;
+  t.mock.method(fs, 'rename', async (from, to) => {
+    if (to.endsWith('report.json')) throw new Error('busy');
+    return rename(from, to);
+  });
+  let error = '';
+  const status = await main(['--demo', '--out', out], { cwd, env: {}, out() {}, err(s) { error += s; } });
+  assert.equal(status, 3);
+  assert.match(error, /Cannot save reports/);
+  assert.deepEqual(readdirSync(out), ['report.html']);
+  assert.equal(readFileSync(prev, 'utf8'), 'older');
 });
